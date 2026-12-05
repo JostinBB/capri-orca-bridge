@@ -115,7 +115,6 @@ export async function accountOperation(cli,op,p={}){
   if(selectionsInProgress.has(cli))throw new Error('Ya hay un cambio de cuenta en curso');
   selectionsInProgress.add(cli);
   try {
-
   const before=summarizeAccountSnapshot(await cli.list());
   const group=before.accounts.find(x=>x.provider===provider);
   if(!group)throw new Error('Proveedor no encontrado');
