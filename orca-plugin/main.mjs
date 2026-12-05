@@ -30,7 +30,7 @@ export async function startServer(orca,{file=pairingPath(),log=()=>{}, accountCl
     if(!constantEqual(req.headers['x-capri-orca-token'],token)) return message(res,401,{ok:false,error:{code:'unauthorized',message:'Clave de conexion no valida'}});
     if(!/^application\/json(?:\s*;|\s*$)/i.test(req.headers['content-type']||'')) return message(res,415,{ok:false,error:{code:'unsupported_media_type',message:'Se requiere application/json'}});
     if(Number(req.headers['content-length'])>MAX_BODY) return message(res,413,{ok:false,error:{code:'too_large',message:'Solicitud demasiado grande'}});
-    let payload;
+    let payload, reservation;
     try {
       // Buffer.concat avoids corrupting accented characters when UTF-8 bytes cross TCP chunks.
       const chunks=[]; let received=0;
@@ -42,17 +42,25 @@ export async function startServer(orca,{file=pairingPath(),log=()=>{}, accountCl
       const mutating=new Set(['open_workspace','send_prompt','focus_agent','launch_agent','resume_session','open_file','select_account']);
       const requestId=parsed.requestId;
       if(mutating.has(parsed.operation) && (typeof requestId!=='string'|| !/^[a-zA-Z0-9-]{10,90}$/.test(requestId))) throw new BridgeError('invalid_params','Falta requestId para accion que modifica Orca');
-      const now=Date.now();
-      for (const [key,row] of seen) if(now-row.at>120000)seen.delete(key);
-      if (seen.size>=250) seen.delete(seen.keys().next().value);
-      if(mutating.has(parsed.operation) && seen.has(requestId)) throw new BridgeError('duplicate','No se repite una accion con el mismo requestId');
-      if(mutating.has(parsed.operation)) seen.set(requestId,{at:now});
-      const output=await bridge.dispatch(parsed.operation,parsed.params||{});
+      if(parsed.params!==undefined && (!parsed.params || typeof parsed.params!=='object' || Array.isArray(parsed.params))) throw new BridgeError('invalid_params','params debe ser un objeto');
+      if(mutating.has(parsed.operation)) {
+        const now=Date.now();
+        for (const [key,row] of seen) if(!row.pending && now-row.at>120000)seen.delete(key);
+        if(seen.has(requestId)) throw new BridgeError('duplicate','No se repite una accion con el mismo requestId');
+        if(seen.size>=250) throw new BridgeError('overloaded','Demasiadas acciones recientes; espera antes de enviar otra');
+        reservation={at:now,pending:true};
+        seen.set(requestId,reservation);
+      }
+      const output=await bridge.dispatch(parsed.operation,parsed.params??{});
       message(res,200,{ok:true,result:output});
     } catch(e) {
-      const status=e.code==='too_large'?413 : e.code==='unauthorized'?401 : (e.code?400:500);
-      if(!(e instanceof SyntaxError))log(`Capri-Orca ${e.code||'unexpected'}: ${String(e.message).slice(0,180)}`);
-      message(res,status,{ok:false,error:{code:e.code||(e instanceof SyntaxError?'invalid_json':'action_failed'),message:e.message||'Error',...(e.details?{details:e.details}:{})}});
+      const known=e instanceof BridgeError;
+      const code=known?e.code:(e instanceof SyntaxError?'invalid_json':'action_failed');
+      const status=code==='too_large'?413 : code==='unauthorized'?401 : code==='overloaded'?429 : (known||code==='invalid_json'?400:500);
+      if(code!=='invalid_json')log(`Capri-Orca ${code}`);
+      message(res,status,{ok:false,error:{code,message:known?e.message:(code==='invalid_json'?'JSON no valido':'Orca no pudo completar la accion'),...(known&&e.details?{details:e.details}:{})}});
+    } finally {
+      if(reservation){reservation.pending=false;reservation.at=Date.now();}
     }
   });
   server.requestTimeout=20_000;
@@ -61,10 +69,18 @@ export async function startServer(orca,{file=pairingPath(),log=()=>{}, accountCl
   await new Promise((resolve,reject)=>{server.once('error',reject); server.listen(0,'127.0.0.1',resolve)});
   const port=server.address().port;
   const data={version:BRIDGE_VERSION,host:'127.0.0.1',port,token,startedAt:Date.now()};
-  fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
-  const tmp=file+'.'+process.pid+'.tmp';
-  fs.writeFileSync(tmp,JSON.stringify(data),{encoding:'utf8',mode:0o600,flag:'wx'});
-  try{fs.renameSync(tmp,file)}catch(e){try{fs.unlinkSync(tmp)}catch{};server.close();throw e}
+  const tmp=file+'.'+process.pid+'.'+crypto.randomBytes(8).toString('hex')+'.tmp';
+  let ownsTmp=false;
+  try {
+    fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+    const fd=fs.openSync(tmp,'wx',0o600); ownsTmp=true;
+    try{fs.writeFileSync(fd,JSON.stringify(data),'utf8')}finally{fs.closeSync(fd)}
+    fs.renameSync(tmp,file); ownsTmp=false;
+  } catch(e) {
+    if(ownsTmp)try{fs.unlinkSync(tmp)}catch{}
+    await new Promise(resolve=>server.close(resolve));
+    throw e;
+  }
   log('Capri-Orca Bridge escuchando solo en 127.0.0.1; autenticacion activada');
   const stop=async()=>{
     try{const current=JSON.parse(fs.readFileSync(file,'utf8'));if(current.token===token&&current.port===port)fs.unlinkSync(file)}catch{}
