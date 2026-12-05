@@ -1,0 +1,15 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {describeRateLimit,summarizeAccountSnapshot,createAccountCli,accountOperation} from '../orca-plugin/accounts.mjs';
+const snapshot=(accounts=[{id:'a'},{id:'b'}],active='a')=>({ok:true,result:{claude:{accounts,activeAccountId:active},rateLimits:{}}});
+const rows=s=>summarizeAccountSnapshot(s).accounts.find(x=>x.provider==='claude').accounts;
+test('empty fresh quota is stale',()=>assert.equal(describeRateLimit({status:'ok',updatedAt:Date.now()}).stale,true));
+test('missing inactive quota is stale',()=>assert.equal(rows(snapshot())[1].usage.stale,true));
+test('extra usage rejects structured unit',()=>assert.equal(describeRateLimit({extraUsage:{enabled:true,unit:{token:'secret'},balance:1}}).extraUsage.unit,null));
+test('quota errors do not echo sensitive upstream text',()=>assert.ok(!JSON.stringify(describeRateLimit({status:'error',error:'SECRET_TOKEN'})).includes('SECRET_TOKEN')));
+test('CLI errors do not echo sensitive upstream text',async()=>{const cli=createAccountCli({executable:'orca',exec:(_e,_a,_o,cb)=>cb(null,JSON.stringify({ok:false,error:{message:'SECRET_TOKEN'}}),'')});await assert.rejects(cli.list(),e=>!e.message.includes('SECRET_TOKEN'));});
+test('invalid IDs are not truncated or selectable',()=>{const id='a'.repeat(170);assert.ok(!rows(snapshot([{id}])).some(x=>x.id===id.slice(0,160)));});
+test('duplicate ID is rejected before change',async()=>{let calls=0;const cli={list:async()=>snapshot([{id:'a'},{id:'b'},{id:'b',needsSignIn:true}]),select:async()=>{calls++}};await assert.rejects(accountOperation(cli,'select_account',{provider:'claude',accountId:'b'}),/no verificada/i);assert.equal(calls,0);});
+test('post-selection sign-in is checked',async()=>{let changed=false;const cli={list:async()=>changed?snapshot([{id:'a'},{id:'b',needsSignIn:true}],'b'):snapshot(),select:async()=>{changed=true}};await assert.rejects(accountOperation(cli,'select_account',{provider:'claude',accountId:'b'}),/no confirmó/i);});
+test('concurrent selections cannot race',async()=>{let release;const wait=new Promise(r=>{release=r});let calls=0,active='a';const cli={list:async()=>snapshot(undefined,active),select:async(_p,id)=>{calls++;await wait;active=id}};const first=accountOperation(cli,'select_account',{provider:'claude',accountId:'b'});const second=accountOperation(cli,'select_account',{provider:'claude',accountId:'b'});const outcomes=Promise.allSettled([first,second]);release();const [a,b]=await outcomes;assert.equal(a.status,'fulfilled');assert.equal(b.status,'rejected');assert.equal(calls,1);});
+test('normal selection, then unchanged selection, remains supported',async()=>{let active='a',calls=0;const cli={list:async()=>snapshot(undefined,active),select:async(_p,id)=>{calls++;active=id}};assert.equal((await accountOperation(cli,'select_account',{provider:'claude',accountId:'b'})).selected,true);assert.equal((await accountOperation(cli,'select_account',{provider:'claude',accountId:'b'})).unchanged,true);assert.equal(calls,1);});
